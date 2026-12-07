@@ -34,6 +34,8 @@ import junit.framework.TestCase;
  * @author Alejandro Abdelnur
  */
 public class XmlStreamReaderTest extends TestCase {
+    private static final String XML7 = "xml-prolog-encoding-no-version";
+    private static final String XML6 = "xml-prolog-encoding-new-line";
     private static final String XML5 = "xml-prolog-encoding-spaced-single-quotes";
     private static final String XML4 = "xml-prolog-encoding-single-quotes";
     private static final String XML3 = "xml-prolog-encoding-double-quotes";
@@ -58,6 +60,14 @@ public class XmlStreamReaderTest extends TestCase {
         assertEquals(xmlReader.getEncoding(), encoding);
 
         is = getXmlStream("no-bom", XML5, encoding, encoding);
+        xmlReader = new XmlStreamReader(is);
+        assertEquals(xmlReader.getEncoding(), encoding);
+
+        is = getXmlStream("no-bom", XML6, encoding, encoding);
+        xmlReader = new XmlStreamReader(is);
+        assertEquals(xmlReader.getEncoding(), encoding);
+
+        is = getXmlStream("no-bom", XML7, encoding, encoding);
         xmlReader = new XmlStreamReader(is);
         assertEquals(xmlReader.getEncoding(), encoding);
     }
@@ -312,6 +322,76 @@ public class XmlStreamReaderTest extends TestCase {
         assertEquals(xmlReader.getEncoding(), "UTF-8");
     }
 
+    private static final long DOS_TIMEOUT_MILLIS = 10000;
+
+    /**
+     * CVE-2024-47554: the prolog encoding pattern must not backtrack quadratically
+     * over input made of repeated "&lt;?xml" declarations.
+     */
+    public void testEncodingPatternRepeatedXmlDeclarationDoS() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 50000; i++) {
+            sb.append("<?xml");
+        }
+        final String prolog = sb.toString();
+        assertCompletesWithin("ENCODING_PATTERN.find()", new Runnable() {
+            public void run() {
+                assertFalse(XmlStreamReader.ENCODING_PATTERN.matcher(prolog).find());
+            }
+        });
+    }
+
+    /**
+     * CVE-2024-47554: XmlStreamReader must not consume excessive CPU detecting the
+     * encoding of a crafted XML prolog filling the whole prolog buffer.
+     */
+    public void testRawCraftedPrologDoS() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 818; i++) {
+            sb.append("<?xml");
+        }
+        sb.append("?>\n<root/>");
+        final byte[] bytes = sb.toString().getBytes("UTF-8");
+        assertCompletesWithin("XmlStreamReader construction", new Runnable() {
+            public void run() {
+                try {
+                    for (int i = 0; i < 5000; i++) {
+                        XmlStreamReader xmlReader = new XmlStreamReader(new ByteArrayInputStream(bytes));
+                        assertEquals("UTF-8", xmlReader.getEncoding());
+                        xmlReader.close();
+                    }
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
+    }
+
+    private static void assertCompletesWithin(String message, final Runnable task) throws Exception {
+        final Throwable[] failure = new Throwable[1];
+        Thread worker = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    failure[0] = t;
+                }
+            }
+        }, "XmlStreamReaderTest-DoS");
+        worker.setDaemon(true);
+        worker.start();
+        worker.join(DOS_TIMEOUT_MILLIS);
+        if (worker.isAlive()) {
+            fail(message + " did not complete within " + DOS_TIMEOUT_MILLIS + " ms");
+        }
+        if (failure[0] instanceof Error) {
+            throw (Error) failure[0];
+        }
+        if (failure[0] instanceof Exception) {
+            throw (Exception) failure[0];
+        }
+    }
+
     // XML Stream generator
 
     private static final int[] NO_BOM_BYTES = {};
@@ -333,6 +413,13 @@ public class XmlStreamReaderTest extends TestCase {
             "<root>{2}</root>");
     private static final MessageFormat XML_WITH_PROLOG = new MessageFormat(
             "<?xml version=\"1.0\"?>\n<root>{2}</root>");
+
+    private static final MessageFormat XML_WITH_PROLOG_AND_ENCODING_NEW_LINES = new MessageFormat(
+            "<?xml\nversion\n=\n\"1.0\"\nencoding\n=\n\"{1}\"\n?>\n<root>{2}</root>");
+
+    private static final MessageFormat XML_EXTERNAL_PARSED_ENTITY_NO_VERSION = new MessageFormat(
+            "<?xml\nencoding\n=\n\"{1}\"\n?>\n<root>{2}</root>");
+
     private static final MessageFormat XML_WITH_PROLOG_AND_ENCODING_DOUBLE_QUOTES = new MessageFormat(
             "<?xml version=\"1.0\" encoding=\"{1}\"?>\n<root>{2}</root>");
     private static final MessageFormat XML_WITH_PROLOG_AND_ENCODING_SINGLE_QUOTES = new MessageFormat(
@@ -351,6 +438,8 @@ public class XmlStreamReaderTest extends TestCase {
         XMLs.put(XML3, XML_WITH_PROLOG_AND_ENCODING_DOUBLE_QUOTES);
         XMLs.put(XML4, XML_WITH_PROLOG_AND_ENCODING_SINGLE_QUOTES);
         XMLs.put(XML5, XML_WITH_PROLOG_AND_ENCODING_SPACED_SINGLE_QUOTES);
+        XMLs.put(XML6, XML_WITH_PROLOG_AND_ENCODING_NEW_LINES);
+        XMLs.put(XML7, XML_EXTERNAL_PARSED_ENTITY_NO_VERSION);
     }
 
     /**
