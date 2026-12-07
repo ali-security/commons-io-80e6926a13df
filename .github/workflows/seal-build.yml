@@ -1,0 +1,93 @@
+name: seal-build
+
+# Upstream commons-io 2.0.1 has no GitHub Actions CI; this workflow builds the
+# release jar and runs the project's own Maven/surefire test suite.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # The release targets Java 1.5 (maven.compile.source/target=1.5); Maven 3.3.9
+      # needs Java 7 to run. setup-java's zulu index no longer lists 7, so fetch
+      # the Zulu 7 tarball from Azul's CDN and hand it to setup-java as a jdkfile.
+      - name: Cache Zulu 7 JDK
+        id: jdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/jdk-dist
+          key: zulu7.56.0.11-jdk7.0.352-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Download Zulu 7 JDK
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/jdk-dist"
+          curl -fsSL -o "${{ runner.temp }}/jdk-dist/zulu7.tar.gz" https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/jdk-dist/zulu7.tar.gz
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven 3.3.9
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-3.3.9
+          key: apache-maven-3.3.9-${{ runner.os }}
+
+      - name: Install Maven 3.3.9
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz | tar -xz -C ~
+
+      - name: Build and test
+        run: |
+          export PATH="$HOME/apache-maven-3.3.9/bin:$PATH"
+          java -version
+          mvn -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B package -Dtest="${{ inputs.test-filter }}" -DfailIfNoTests=false
+          else
+            mvn -B package
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          t = f = e = s = 0
+          skipped = []
+          for p in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(p).getroot()
+              t += int(r.get("tests", 0)); f += int(r.get("failures", 0))
+              e += int(r.get("errors", 0)); s += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  sk = tc.find("skipped")
+                  if sk is not None:
+                      skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), sk.get("message") or "skipped by test"))
+          print("SUREFIRE TOTAL: tests=%d passed=%d failures=%d errors=%d skipped=%d" % (t, t - f - e - s, f, e, s))
+          for line in skipped:
+              print("SKIPPED " + line)
+          EOF
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jar
+          path: target/commons-io-2.0.1.jar
+          if-no-files-found: error
